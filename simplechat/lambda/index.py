@@ -1,9 +1,14 @@
 # lambda/index.py
 import json
 import os
-import boto3
 import re  # 正規表現モジュールをインポート
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from datetime import datetime, timedelta, timezone
+
+import boto3
 from botocore.config import Config
 from botocore.exceptions import ClientError
 
@@ -24,6 +29,35 @@ bedrock_region = None
 MODEL_ID = os.environ.get("MODEL_ID", "us.amazon.nova-lite-v1:0")
 
 # ------------------------------------------------------------
+# LLM provider selection (Lecture 07 Advanced 1).
+# "bedrock" (default) keeps the original behavior. "gemini" calls the Gemini API
+# with the key stored in AWS Secrets Manager (GEMINI_SECRET_ARN).
+# ------------------------------------------------------------
+SUPPORTED_PROVIDERS = ("bedrock", "gemini")
+LLM_PROVIDER = os.environ.get("LLM_PROVIDER", "bedrock").strip().lower()
+if LLM_PROVIDER not in SUPPORTED_PROVIDERS:
+    raise ValueError(f"LLM_PROVIDER must be one of {SUPPORTED_PROVIDERS}, got {LLM_PROVIDER!r}")
+
+
+def read_max_output_tokens():
+    """Read MAX_OUTPUT_TOKENS (1-8192, default 512) and fail fast on invalid values."""
+    value = int(os.environ.get("MAX_OUTPUT_TOKENS", "512"))
+    if not 1 <= value <= 8192:
+        raise ValueError(f"MAX_OUTPUT_TOKENS must be between 1 and 8192, got {value}")
+    return value
+
+
+MAX_OUTPUT_TOKENS = read_max_output_tokens()
+TEMPERATURE = 0.7
+TOP_P = 0.9
+
+GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
+GEMINI_SECRET_ARN = os.environ.get("GEMINI_SECRET_ARN", "")
+GEMINI_TIMEOUT_SECONDS = 25  # API Gateway gives up after 29 s, so stop waiting before that
+GEMINI_MODEL_PATTERN = re.compile(r"^[A-Za-z0-9._-]+$")
+gemini_api_key = None  # cached for the lifetime of this Lambda instance
+
+# ------------------------------------------------------------
 # 共有の Bedrock への切り替え
 # 第 7 回の授業のための一時的な仕組み。最終課題などでは利用不可。
 # 共有のロールは宿題提出期限のあとに消える。
@@ -36,6 +70,10 @@ SHARED_BEDROCK_ROLE_ARN = os.environ.get("SHARED_BEDROCK_ROLE_ARN", "")
 use_shared_bedrock = False   # 一度切り替えたら、この Lambda が動いている間は共有のほうを使う
 shared_bedrock_client = None
 shared_bedrock_expiration = None
+
+
+class LlmError(Exception):
+    """A failure while calling the LLM provider. Details go to the logs only."""
 
 
 def cannot_use_own_bedrock(error):
@@ -144,16 +182,122 @@ def parse_request(event):
     return message, history
 
 
+def init_clients(context):
+    """Set the region from the invoked ARN and create the Bedrock client once per instance."""
+    global bedrock_client, bedrock_region
+    if bedrock_region is None:
+        bedrock_region = extract_region_from_arn(context.invoked_function_arn)
+    if LLM_PROVIDER == "bedrock" and bedrock_client is None:
+        # 再試行は 1 回まで（共有の Bedrock に切り替えるまでに、長く待たせないため）
+        bedrock_client = boto3.client('bedrock-runtime', region_name=bedrock_region,
+                                      config=Config(retries={"mode": "standard", "max_attempts": 2}))
+        print(f"Initialized Bedrock client in region: {bedrock_region}")
+
+
+def call_bedrock(messages):
+    """Call Bedrock (Nova) and return {"text", "stop_reason", "input_tokens", "output_tokens"}."""
+    # Nova Liteモデル用のリクエストペイロードを構築（会話履歴を含める）
+    request_payload = {
+        "messages": [{"role": msg["role"], "content": [{"text": msg["content"]}]} for msg in messages],
+        "inferenceConfig": {
+            "maxTokens": MAX_OUTPUT_TOKENS,
+            "stopSequences": [],
+            "temperature": TEMPERATURE,
+            "topP": TOP_P
+        }
+    }
+    # ensure_ascii=False：日本語を \uXXXX ではなく、読める文字のままログに書く
+    print("Calling Bedrock invoke_model API with payload:", json.dumps(request_payload, ensure_ascii=False))
+    # invoke_model APIを呼び出し（自分のアカウントで使えないときは、共有の Bedrock を使う）
+    response = invoke_bedrock(modelId=MODEL_ID, body=json.dumps(request_payload), contentType="application/json")
+    response_body = json.loads(response['body'].read())
+    print("Bedrock response:", json.dumps(response_body, default=str, ensure_ascii=False))
+
+    content = ((response_body.get('output') or {}).get('message') or {}).get('content')
+    if not content:
+        raise LlmError("No response content from the model")
+    usage = response_body.get("usage") or {}
+    return {"text": content[0].get("text", ""), "stop_reason": response_body.get("stopReason"),
+            "input_tokens": usage.get("inputTokens"), "output_tokens": usage.get("outputTokens")}
+
+
+def to_gemini_contents(messages):
+    """Convert the frontend history (user/assistant, content) to Gemini contents (user/model, parts)."""
+    role_map = {"user": "user", "assistant": "model"}
+    return [{"role": role_map[msg["role"]], "parts": [{"text": msg["content"]}]} for msg in messages]
+
+
+def get_gemini_api_key():
+    """Read the Gemini API key from Secrets Manager once and cache it. Never log the key."""
+    global gemini_api_key
+    if gemini_api_key is None:
+        if not GEMINI_SECRET_ARN:
+            raise LlmError("GEMINI_SECRET_ARN is not set")
+        client = boto3.client("secretsmanager", region_name=bedrock_region)
+        secret = client.get_secret_value(SecretId=GEMINI_SECRET_ARN)["SecretString"].strip()
+        if not secret:
+            raise LlmError("The Gemini API key secret is empty")
+        gemini_api_key = secret
+    return gemini_api_key
+
+
+def post_gemini(payload):
+    """POST a generateContent request and return the parsed JSON body."""
+    if not GEMINI_MODEL_PATTERN.match(MODEL_ID):
+        raise LlmError("MODEL_ID is not a valid Gemini model name")
+    url = f"{GEMINI_API_BASE}/{urllib.parse.quote(MODEL_ID)}:generateContent"
+    request = urllib.request.Request(
+        url, data=json.dumps(payload).encode("utf-8"), method="POST",
+        headers={"Content-Type": "application/json", "x-goog-api-key": get_gemini_api_key()})
+    try:
+        with urllib.request.urlopen(request, timeout=GEMINI_TIMEOUT_SECONDS) as response:
+            return json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as error:
+        # One line, so CloudWatch keeps the whole error in a single log event
+        detail = " ".join(error.read().decode("utf-8", "replace").split())[:500]
+        raise LlmError(f"Gemini HTTP {error.code}: {detail}") from None
+    except (urllib.error.URLError, TimeoutError) as error:
+        raise LlmError(f"Gemini request failed: {error}") from None
+
+
+def call_gemini(messages):
+    """Call Gemini generateContent and return the same dict shape as call_bedrock."""
+    payload = {
+        "contents": to_gemini_contents(messages),
+        "generationConfig": {"maxOutputTokens": MAX_OUTPUT_TOKENS, "temperature": TEMPERATURE, "topP": TOP_P},
+    }
+    print("Calling Gemini generateContent with payload:", json.dumps(payload, ensure_ascii=False))
+    response_body = post_gemini(payload)
+    print("Gemini response:", json.dumps(response_body, ensure_ascii=False))
+
+    candidates = response_body.get("candidates") or []
+    if not candidates:
+        raise LlmError(f"No candidates from Gemini (promptFeedback={response_body.get('promptFeedback')})")
+    parts = (candidates[0].get("content") or {}).get("parts") or []
+    text = "".join(part.get("text", "") for part in parts if not part.get("thought"))
+    if not text:
+        raise LlmError(f"No response text from Gemini (finishReason={candidates[0].get('finishReason')})")
+    usage = response_body.get("usageMetadata") or {}
+    return {"text": text, "stop_reason": candidates[0].get("finishReason"),
+            "input_tokens": usage.get("promptTokenCount"), "output_tokens": usage.get("candidatesTokenCount"),
+            "thinking_tokens": usage.get("thoughtsTokenCount")}
+
+
+def generate_answer(messages):
+    """Call the configured provider, then log one structured summary line for evaluation."""
+    started = time.perf_counter()
+    result = call_gemini(messages) if LLM_PROVIDER == "gemini" else call_bedrock(messages)
+    summary = {key: value for key, value in result.items() if key != "text"}
+    summary.update(provider=LLM_PROVIDER, model=MODEL_ID, max_output_tokens=MAX_OUTPUT_TOKENS,
+                   latency_ms=round((time.perf_counter() - started) * 1000))
+    print("LLM result:", json.dumps(summary))
+    return result["text"]
+
+
 def lambda_handler(event, context):
     try:
         # コンテキストから実行リージョンを取得し、クライアントを初期化
-        global bedrock_client, bedrock_region
-        if bedrock_client is None:
-            bedrock_region = extract_region_from_arn(context.invoked_function_arn)
-            # 再試行は 1 回まで（共有の Bedrock に切り替えるまでに、長く待たせないため）
-            bedrock_client = boto3.client('bedrock-runtime', region_name=bedrock_region,
-                                          config=Config(retries={"mode": "standard", "max_attempts": 2}))
-            print(f"Initialized Bedrock client in region: {bedrock_region}")
+        init_clients(context)
 
         # event には、ログインのトークン（Authorization ヘッダー）やメールアドレスが
         # 含まれるため、ログにはそのまま書かない
@@ -162,71 +306,17 @@ def lambda_handler(event, context):
         message, conversation_history = parse_request(event)
 
         print("Processing message:", message)
-        print("Using model:", MODEL_ID)
+        print("Using model:", MODEL_ID, "via", LLM_PROVIDER)
 
-        # 会話履歴を使用
+        # 会話履歴にユーザーメッセージを追加し、モデルに渡す
         messages = conversation_history.copy()
-
-        # ユーザーメッセージを追加
-        messages.append({
-            "role": "user",
-            "content": message
-        })
-
-        # Nova Liteモデル用のリクエストペイロードを構築
-        # 会話履歴を含める
-        bedrock_messages = []
-        for msg in messages:
-            if msg["role"] == "user":
-                bedrock_messages.append({
-                    "role": "user",
-                    "content": [{"text": msg["content"]}]
-                })
-            elif msg["role"] == "assistant":
-                bedrock_messages.append({
-                    "role": "assistant",
-                    "content": [{"text": msg["content"]}]
-                })
-
-        # invoke_model用のリクエストペイロード
-        request_payload = {
-            "messages": bedrock_messages,
-            "inferenceConfig": {
-                "maxTokens": 512,
-                "stopSequences": [],
-                "temperature": 0.7,
-                "topP": 0.9
-            }
-        }
-
-        # ensure_ascii=False：日本語を \uXXXX ではなく、読める文字のままログに書く
-        print("Calling Bedrock invoke_model API with payload:", json.dumps(request_payload, ensure_ascii=False))
-
-        # invoke_model APIを呼び出し（自分のアカウントで使えないときは、共有の Bedrock を使う）
-        response = invoke_bedrock(
-            modelId=MODEL_ID,
-            body=json.dumps(request_payload),
-            contentType="application/json"
-        )
-
-        # レスポンスを解析
-        response_body = json.loads(response['body'].read())
-        print("Bedrock response:", json.dumps(response_body, default=str, ensure_ascii=False))
-
-        # 応答の検証
-        if not response_body.get('output') or not response_body['output'].get('message') or not response_body['output']['message'].get('content'):
-            raise Exception("No response content from the model")
-
-        # アシスタントの応答を取得
-        assistant_response = response_body['output']['message']['content'][0]['text']
+        messages.append({"role": "user", "content": message})
+        assistant_response = generate_answer(messages)
 
         # アシスタントの応答を会話履歴に追加
-        messages.append({
-            "role": "assistant",
-            "content": assistant_response
-        })
+        messages.append({"role": "assistant", "content": assistant_response})
 
-        # 成功レスポンスの返却
+        # 成功レスポンスの返却（画面との契約は変えない）
         return make_response(200, {
             "success": True,
             "response": assistant_response,

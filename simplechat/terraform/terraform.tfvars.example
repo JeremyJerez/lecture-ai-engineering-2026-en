@@ -20,3 +20,16 @@ project_name = "simplechat"
 # 呼び出す Bedrock のモデル
 model_id = "us.amazon.nova-lite-v1:0"
 # model_id = "us.amazon.nova-micro-v1:0"
+
+# ---------- Homework Advanced 1: Gemini instead of Bedrock ----------
+# First store the key with the AWS CLI (never in this file):
+#   aws secretsmanager create-secret --name simplechat/gemini-api-key --secret-string "$GEMINI_API_KEY"
+# Then replace the model_id line above and uncomment:
+# llm_provider = "gemini"
+# model_id     = "gemini-3.5-flash-lite"
+# max_output_tokens = 512
+
+# ---------- Homework Advanced 2: Blue/Green with the live alias ----------
+# enable_blue_green = true
+# stable_version    = "1"   # Blue (use the version number from terraform output)
+# canary_weight     = 0.1   # share routed to the latest version (Green)

@@ -47,9 +47,67 @@ variable "project_name" {
 }
 
 variable "model_id" {
-  description = "Lambda から呼び出す Bedrock のモデル ID（推論プロファイル ID）"
+  description = "Lambda から呼び出すモデル。Bedrock の推論プロファイル ID、または llm_provider = \"gemini\" のときは Gemini のモデル名"
   type        = string
   default     = "us.amazon.nova-lite-v1:0"
+}
+
+# ---------- Lecture 07 Advanced 1: switch the LLM endpoint ----------
+variable "llm_provider" {
+  description = "LLM provider called by the Lambda: \"bedrock\" (default) or \"gemini\""
+  type        = string
+  default     = "bedrock"
+
+  validation {
+    condition     = contains(["bedrock", "gemini"], var.llm_provider)
+    error_message = "llm_provider must be \"bedrock\" or \"gemini\"."
+  }
+}
+
+variable "gemini_secret_name" {
+  description = "Secrets Manager secret that holds the Gemini API key. Create it with the AWS CLI, not Terraform, so the key never enters state"
+  type        = string
+  default     = "simplechat/gemini-api-key"
+}
+
+variable "max_output_tokens" {
+  description = "Maximum output tokens per answer (Bedrock maxTokens / Gemini maxOutputTokens)"
+  type        = number
+  default     = 512
+
+  validation {
+    condition     = var.max_output_tokens >= 1 && var.max_output_tokens <= 8192 && floor(var.max_output_tokens) == var.max_output_tokens
+    error_message = "max_output_tokens must be a whole number from 1 to 8192."
+  }
+}
+
+# ---------- Lecture 07 Advanced 2: Blue/Green with a Lambda alias ----------
+variable "enable_blue_green" {
+  description = "Publish Lambda versions and route API Gateway through the live alias. false keeps the original deployment"
+  type        = bool
+  default     = false
+}
+
+variable "stable_version" {
+  description = "Primary version (Blue) for the live alias. A null value uses the latest version."
+  type        = string
+  default     = null
+}
+
+variable "canary_weight" {
+  description = "Fraction routed to the latest version (Green), from 0 inclusive to 1 exclusive."
+  type        = number
+  default     = 0
+
+  validation {
+    condition     = var.canary_weight >= 0 && var.canary_weight < 1
+    error_message = "canary_weight must be greater than or equal to 0 and less than 1."
+  }
+
+  validation {
+    condition     = var.canary_weight == 0 || var.enable_blue_green
+    error_message = "Set enable_blue_green = true before using canary_weight."
+  }
 }
 
 # 第 7 回の授業のための一時的な仕組み。最終課題などでは利用不可。

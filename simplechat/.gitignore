@@ -29,3 +29,7 @@ frontend/.env*.local
 # Lambda のテスト結果など
 response.json
 *.log
+
+# Lecture 07 local simulation output (real Gemini answers and timings)
+local/out/
+local/__pycache__/

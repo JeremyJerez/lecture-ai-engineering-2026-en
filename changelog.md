@@ -3,6 +3,11 @@
 ## 2026-10-20
 - Added input and output token counts to the LLM ask command's usage output.
 
+## 2026-12-06
+- Se agregó a `simplechat/lambda/index.py` el proveedor Gemini (`LLM_PROVIDER=gemini`, solo `urllib.request`, clave leída de Secrets Manager con caché) manteniendo Bedrock como valor predeterminado y el mismo contrato con el frontend; se agregó el límite configurable `MAX_OUTPUT_TOKENS` y una línea de log `LLM result:` por llamada.
+- Se agregaron a Terraform el secreto de Gemini con permiso `secretsmanager:GetSecretValue` limitado a ese ARN y el alias Blue/Green `live` (`lambda_alias.tf`), ambos desactivados por defecto (`llm_provider = "bedrock"`, `enable_blue_green = false`) para que el ejercicio siga planificando 36 recursos.
+- Se agregó `simplechat/local/` con un arnés local que ejecuta el handler real contra la API de Gemini con AWS simulado, un simulador de canario y una verificación de sintaxis HCL; se documentaron los resultados en `lectures/07/answer.md` como simulación.
+
 ## 2026-11-26
 - Se agregaron los servidores MCP `fetch` (mcp-server-fetch==2026.11.11) y `aws` (URL remota) a `app/mcp_servers.json` y se completó la sección de ejercicios de `lectures/06/answer.md` (pasos 1 a 4).
 - Se creó la rama `lec06` a partir de `lec05` y se completó la tarea avanzada de la Lección 06 en `lectures/06/answer.md`: comparación de la configuración de servidores MCP de Gemini CLI (documentación oficial, consultada el 2026-11-26) con `app/mcp_servers.json`.

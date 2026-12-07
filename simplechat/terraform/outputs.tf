@@ -24,8 +24,23 @@ output "chat_api_endpoint" {
 }
 
 output "model_id" {
-  description = "Lambda が呼び出す Bedrock のモデル ID"
+  description = "Lambda が呼び出すモデル（Bedrock のモデル ID または Gemini のモデル名）"
   value       = var.model_id
+}
+
+output "llm_provider" {
+  description = "LLM provider called by the Lambda (bedrock or gemini)"
+  value       = var.llm_provider
+}
+
+output "chat_lambda_latest_version" {
+  description = "Latest published Lambda version ($LATEST while enable_blue_green = false)"
+  value       = aws_lambda_function.chat.version
+}
+
+output "chat_lambda_alias_version" {
+  description = "Primary version of the live alias (null while enable_blue_green = false)"
+  value       = one(aws_lambda_alias.live[*].function_version)
 }
 
 output "chat_lambda_function_name" {
