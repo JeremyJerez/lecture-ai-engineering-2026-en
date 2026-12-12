@@ -26,7 +26,29 @@
 
 <!-- Complete one level. -->
 
-- Level (Basic / Implementation / Advanced):
+- Level (Basic / Implementation / Advanced): Advanced (quality gate in GitHub Actions)
 - What you did:
-- Results:
+  1. Copied `lectures/08/gate.yml` unchanged to `.github/workflows/gate.yml` on `lec08` and pushed it. Actions was already enabled on my fork.
+  2. Added the repository secret `GEMINI_API_KEY` under Settings → Secrets and variables → Actions (separate from my local `.env`).
+  3. Created `lec08-gate-test`, removed the same citation line from `INSTRUCTIONS` in `app/agent.py` as in STEP 2, committed "Remove citation instruction to test the gate", pushed, and opened trial PR #8 from `lec08-gate-test` into `lec08` in my own fork.
+  4. Read the failing check, then ran `git revert --no-edit HEAD`, pushed, and checked that the job passed. Closed PR #8 without merging.
+- Results (2026-12-12, runner `ubuntu-latest`):
+
+| Run | Commit | Stage 0 | Stage 1 | pass_rate | citation_rate | Changed since baseline | Check |
+|---|---|---|---|---|---|---|---|
+| Line removed | `e6720a1` | passed | 3 cases failed (citation ✗, expected lecture ✗, search ✓) | 0.00 | 0.00 | Instructions | **failure** (exit code 1) |
+| After revert | `8babe81` | passed | 3 cases passed | 1.00 | 1.00 | none | **success** |
+
+  - The failure was in stage 1 only. Stage 0 (unit tests) passed with the line removed, so without the live-model stage the PR would have shown a green check.
+  - The failing log had the same pattern as my local STEP 2: search worked, but the answers named sources without a `Lecture N · PDF p.N` citation, for example "According to Lecture 02: …" and "According to Lecture 03 (specifically in Part 2, "Building an agent"), …".
+  - Recovery took one revert commit; the rerun started automatically on push and passed.
 - Notes or questions:
+  - **Line endings confirmed.** Locally on Windows every run reported "Changed since baseline: Evaluation set". In Actions on Linux the passing run reported "Changed since baseline: none". That confirms the cause I found in the exercise: Git checks the file out with CRLF on Windows (`core.autocrlf=true`), and the gate hashes the raw bytes. A `.gitattributes` rule such as `data/eval/* text eol=lf`, or normalizing line endings in `sha()`, would make the fingerprint the same on every machine.
+  - **Protecting the gate.** The check itself does not stop a merge: anyone who can push could merge PR #8 with a red check, or edit `.github/workflows/gate.yml`, `app/gate.py` or `data/eval/*` to make the gate pass. To close those gaps:
+    - Branch protection (or a ruleset) on `main` and `lec08` that requires the "Quality gate" check to pass and requires a pull request review before merging.
+    - A `CODEOWNERS` file that assigns `.github/workflows/`, `app/gate.py` and `data/eval/` to a reviewer, together with "Require review from Code Owners", so a change to the gate or the evaluation data cannot be merged by the same person who wrote it.
+    - Keep `permissions: contents: read` (already in the template) so the workflow cannot push changes itself.
+  - **Secrets and forks.** The secret reached the trial PR because it came from a branch in my own repository. A PR from someone else's fork would not receive it, so stage 1 would be skipped with the warning step, and the check would pass after stage 0 only. A required check therefore should not count a run where stage 1 was skipped as a real pass.
+  - Both CI runs printed "(uncommitted changes)" in `[config]`, even though the checkout was clean. I did not find which file the runner sees as modified; possibly something created during `uv sync`. Question: is that expected on the runner?
+  - The template installs `uv` with `pipx install uv` without a version, and `actions/checkout@v6` is a moving tag. Pinning both (a `uv` version and the action's commit SHA) would make the gate itself reproducible.
+  - AI tool use: I used an AI coding assistant (Kiro) to create the branches, commits and PR from my instructions, and to read the Actions logs; I added the Actions secret myself and decided each step. I checked the results above in the run logs.

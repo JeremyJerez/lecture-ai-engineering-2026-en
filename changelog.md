@@ -7,6 +7,9 @@
 - Se creó la rama `lec08` a partir de `lec07`, se incorporó la traducción final del curso (comentarios en inglés en `simplechat/`) conservando los cambios de la Lección 07, y se tradujeron al inglés los comentarios restantes del código propio.
 - Se completó la sección de ejercicios de `lectures/08/answer.md` (pasos 1 a 3 de la compuerta de calidad con MLflow), incluida la observación de que los finales de línea CRLF en Windows cambian `eval_set_sha`.
 
+## 2026-12-12
+- Se agregó el flujo de GitHub Actions `.github/workflows/gate.yml` (copia sin cambios de `lectures/08/gate.yml`) y se probó con el PR de prueba #8: falló al quitar la instrucción de citas y pasó tras revertirla; el PR se cerró sin fusionar. Se documentó la tarea avanzada en `lectures/08/answer.md`, incluida la confirmación en Linux del problema de finales de línea y propuestas de protección de rama y CODEOWNERS.
+
 ## 2026-12-06
 - Se agregó a `simplechat/lambda/index.py` el proveedor Gemini (`LLM_PROVIDER=gemini`, solo `urllib.request`, clave leída de Secrets Manager con caché) manteniendo Bedrock como valor predeterminado y el mismo contrato con el frontend; se agregó el límite configurable `MAX_OUTPUT_TOKENS` y una línea de log `LLM result:` por llamada.
 - Se agregaron a Terraform el secreto de Gemini con permiso `secretsmanager:GetSecretValue` limitado a ese ARN y el alias Blue/Green `live` (`lambda_alias.tf`), ambos desactivados por defecto (`llm_provider = "bedrock"`, `enable_blue_green = false`) para que el ejercicio siga planificando 36 recursos.
